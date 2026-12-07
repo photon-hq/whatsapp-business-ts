@@ -49,7 +49,17 @@ export interface InboundMessage {
   readonly content: InboundContent;
   readonly context?: MessageContext;
   readonly errors: readonly WhatsAppApiError[];
+  /**
+   * The sender's phone number. Empty when Meta leaves it out, which it does
+   * for a sender with a WhatsApp username whose number it doesn't share with
+   * the business. `fromUserId` identifies the sender either way.
+   */
   readonly from: string;
+  /**
+   * The sender's business-scoped user ID, e.g. "US.13491208655302741918".
+   * To reply when `from` is empty, send to it as `recipient`.
+   */
+  readonly fromUserId?: string;
   readonly id: string;
   readonly messageType: string;
   readonly referral?: Referral;
@@ -86,7 +96,13 @@ export interface StatusUpdate {
   readonly errors: readonly WhatsAppApiError[];
   readonly id: string;
   readonly pricing?: Pricing;
+  /** The recipient's phone number. Empty when Meta doesn't share it. */
   readonly recipientId: string;
+  /**
+   * The recipient's business-scoped user ID. Meta leaves it out of a failed
+   * status for a message sent to a phone number.
+   */
+  readonly recipientUserId?: string;
   readonly status: MessageStatus;
   readonly timestamp: Date;
 }

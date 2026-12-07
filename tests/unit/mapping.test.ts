@@ -8,6 +8,9 @@ import {
 } from "../../src/transport/mapper.ts";
 import type { SendMessageParams } from "../../src/types/messages.ts";
 
+// A business-scoped user ID, in the format of Meta's example.
+const USER_ID = "US.13491208655302741918";
+
 describe("mapSendParams", () => {
   it("maps text string shorthand", () => {
     const params: SendMessageParams = { to: "+1234", text: "Hello" };
@@ -109,6 +112,18 @@ describe("mapSendParams", () => {
     });
     expect(result.replyToMessageId).toBe("wamid.xxx");
     expect(result.bizOpaqueCallbackData).toBe("cb123");
+  });
+
+  it("maps recipient for a user known only by business-scoped user ID", () => {
+    const result = mapSendParams({ recipient: USER_ID, text: "Hi" });
+    expect(result.recipient).toBe(USER_ID);
+    expect(result.to).toBe("");
+  });
+
+  it("maps both to and recipient when both are set", () => {
+    const result = mapSendParams({ to: "+1", recipient: USER_ID, text: "Hi" });
+    expect(result.to).toBe("+1");
+    expect(result.recipient).toBe(USER_ID);
   });
 
   it("maps template", () => {
@@ -310,6 +325,36 @@ describe("mapInboundMessage", () => {
     } as any);
     expect(result.content.type).toBe("unknown");
   });
+
+  it("maps the sender's business-scoped user ID when the phone number is left out", () => {
+    const result = mapInboundMessage({
+      id: "msg4",
+      from: "",
+      fromUserId: USER_ID,
+      timestamp: new Date(),
+      type: "text",
+      text: { body: "Hello" },
+      contacts: [],
+      errors: [],
+    } as any);
+    expect(result.from).toBe("");
+    expect(result.fromUserId).toBe(USER_ID);
+  });
+
+  it("maps both the phone number and the business-scoped user ID when Meta sends both", () => {
+    const result = mapInboundMessage({
+      id: "msg5",
+      from: "+1234",
+      fromUserId: USER_ID,
+      timestamp: new Date(),
+      type: "text",
+      text: { body: "Hello" },
+      contacts: [],
+      errors: [],
+    } as any);
+    expect(result.from).toBe("+1234");
+    expect(result.fromUserId).toBe(USER_ID);
+  });
 });
 
 describe("mapEvent", () => {
@@ -344,6 +389,24 @@ describe("mapEvent", () => {
     expect(result?.type).toBe("status");
     if (result?.type === "status") {
       expect(result.status.status).toBe("delivered");
+    }
+  });
+
+  it("maps the recipient's business-scoped user ID on a status", () => {
+    const result = mapEvent({
+      cursor: { value: "cursor4" },
+      status: {
+        id: "msg1",
+        status: MessageStatus.MESSAGE_STATUS_DELIVERED,
+        timestamp: new Date(),
+        recipientId: "",
+        recipientUserId: USER_ID,
+        errors: [],
+      },
+    } as any);
+    expect(result?.type).toBe("status");
+    if (result?.type === "status") {
+      expect(result.status.recipientUserId).toBe(USER_ID);
     }
   });
 
