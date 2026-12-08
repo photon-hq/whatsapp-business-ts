@@ -21,6 +21,13 @@ import type { WhatsAppEvent } from "../types/events.ts";
  */
 export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
 
+/**
+ * Page size used during resumable cursor catch-up. Matches the gateway's
+ * default `fetchMissedEvents` page cap (100) so full pages trigger follow-up
+ * pages until the backlog is drained.
+ */
+const CATCH_UP_PAGE_SIZE = 100;
+
 /** Mirrors gRPC DEADLINE_EXCEEDED — the closest status to a stalled stream. */
 const GRPC_DEADLINE_EXCEEDED = 4;
 
@@ -35,31 +42,90 @@ const stallError = (timeoutMs: number): ConnectionError =>
     }
   );
 
+const ABORTED = Symbol("aborted");
+
 /**
- * Await the iterator's next frame, but give up after `timeoutMs`.
+ * Await the iterator's next frame, giving up immediately when `signal` aborts
+ * or after `timeoutMs` (when > 0) without any frame.
  *
- * On timeout the pending `next()` is abandoned; a frame that resolves into
- * it afterwards is dropped. That is safe ONLY because the caller tears the
- * stream down and reconnects through the cursor gap-fill path, which
- * replays anything missed — do not reuse this helper anywhere without that
- * guarantee (same class of race as the server-side event-loss fix in
- * spectrum-whatsapp-business commit 44cf851).
+ * On timeout or abort the pending `next()` is abandoned and any late rejection
+ * is absorbed so it cannot surface as an unhandled rejection. On timeout, that
+ * is safe ONLY because the caller tears the stream down and reconnects through
+ * the cursor gap-fill path, which replays anything missed — do not reuse this
+ * helper anywhere without that guarantee (same class of race as the
+ * server-side event-loss fix in spectrum-whatsapp-business commit 44cf851).
  */
-const nextOrStall = async <T>(
+const nextOrStallOrAbort = <T>(
   iterator: AsyncIterator<T>,
-  timeoutMs: number
-): Promise<IteratorResult<T>> => {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await new Promise<IteratorResult<T>>((resolve, reject) => {
-      timer = setTimeout(() => reject(stallError(timeoutMs)), timeoutMs);
-      iterator.next().then(resolve, reject);
-    });
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<IteratorResult<T> | typeof ABORTED> => {
+  if (signal?.aborted) {
+    return Promise.resolve(ABORTED);
   }
+  return new Promise<IteratorResult<T> | typeof ABORTED>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(ABORTED);
+    };
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(stallError(timeoutMs));
+      }, timeoutMs);
+    }
+
+    let nextPromise: Promise<IteratorResult<T>>;
+    try {
+      nextPromise = iterator.next();
+    } catch (error) {
+      settled = true;
+      cleanup();
+      reject(error);
+      return;
+    }
+
+    nextPromise.then(
+      (result) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(result);
+      },
+      (error: unknown) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(error);
+      }
+    );
+  });
 };
 
 export class EventsResource {
@@ -70,7 +136,8 @@ export class EventsResource {
   }
 
   subscribe(options?: SubscribeOptions): TypedEventStream<WhatsAppEvent> {
-    let lastCursor = options?.cursor;
+    let lastCursor = options?.cursor || undefined;
+
     const stallTimeoutMs = options?.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
     // Closing the returned stream has to kill the reconnect loop underneath it.
     // Closing alone only queues `return()` on the generator, which lands at a
@@ -91,41 +158,52 @@ export class EventsResource {
     }
 
     const stream = withResumableReconnect<WhatsAppEvent>(
-      () =>
+      (attemptSignal, attemptContext) =>
         this._mapStream(
-          (signal) => this._client.subscribeEvents({}, { signal }),
-          controller.signal,
-          (c) => {
-            lastCursor = c;
-          },
+          this._client.subscribeEvents({}, { signal: attemptSignal }),
+          attemptSignal,
+          attemptContext.observeRawCursor,
           options?.onActivity,
           stallTimeoutMs
         ),
       async (cursor, signal) => {
         try {
           const response = await this._client.fetchMissedEvents(
-            { cursor: { value: cursor } },
+            { cursor: { value: cursor }, limit: CATCH_UP_PAGE_SIZE },
             { signal }
           );
-          // Advance the resume cursor past what the gap-fill replayed —
-          // otherwise a connect failure right after a gap-fill re-fetches
-          // (and re-delivers) the same events on the next attempt. Read it
-          // from the RAW frames, before mapMissedEvent filters: a batch may
-          // end with frames this SDK version drops, and the cursor must
-          // still move past them (mirrors the live path in _mapStream).
-          const latest = response.events.at(-1)?.cursor?.value;
-          if (latest) {
-            lastCursor = latest;
+          const rawCursors: string[] = [];
+          for (const frame of response.events) {
+            const value = frame.cursor?.value;
+            if (value) {
+              rawCursors.push(value);
+            }
           }
-          return response.events
+          const nextCursor = rawCursors.at(-1);
+          const events = response.events
             .map(mapMissedEvent)
             .filter((e): e is WhatsAppEvent => e !== null);
+          return {
+            events,
+            hasMore: response.events.length >= CATCH_UP_PAGE_SIZE,
+            nextCursor,
+            rawCursors,
+          };
         } catch (err) {
           throw fromGrpcError(err);
         }
       },
       () => lastCursor,
-      { ...options?.reconnect, signal: controller.signal }
+      { ...options?.reconnect, signal: controller.signal },
+      {
+        advanceCursor: (cursor) => {
+          if (cursor) {
+            lastCursor = cursor;
+          }
+        },
+        catchUpPageTimeoutMs: stallTimeoutMs > 0 ? stallTimeoutMs : undefined,
+        getEventCursor: (event) => event.cursor || undefined,
+      }
     );
 
     return new TypedEventStream(stream, () => {
@@ -153,31 +231,26 @@ export class EventsResource {
   }
 
   private async *_mapStream(
-    openCall: (signal: AbortSignal) => AsyncIterable<SubscribeEventsResponse>,
-    closeSignal: AbortSignal,
-    onCursor: (cursor: string) => void,
+    rpcStream: AsyncIterable<SubscribeEventsResponse>,
+    signal: AbortSignal,
+    onUnmappedCursor: (cursor: string) => void,
     onActivity?: () => void,
-    stallTimeoutMs?: number
+    stallTimeoutMs = 0
   ): AsyncGenerator<WhatsAppEvent> {
-    // Each live call gets its own signal, aborted when this stream ends for
-    // any reason or the subscription is closed. Aborting is what cancels the
-    // call: return() on its iterator only queues behind a pending next(), and
-    // a stalled call never settles that next(), so the server kept every
-    // stream dropped that way until the client process exited.
-    const call = new AbortController();
-    const cancelCall = (): void => call.abort();
-    closeSignal.addEventListener("abort", cancelCall, { once: true });
-    const iterator = openCall(call.signal)[Symbol.asyncIterator]();
+    const iterator = rpcStream[Symbol.asyncIterator]();
     try {
       for (;;) {
         // The stall timer spans only the wait for the SERVER's next frame —
         // it is never armed while a slow consumer holds the yield below, so
-        // backpressure cannot false-trigger a reconnect.
-        const result =
-          stallTimeoutMs && stallTimeoutMs > 0
-            ? await nextOrStall(iterator, stallTimeoutMs)
-            : await iterator.next();
-        if (result.done) {
+        // backpressure cannot false-trigger a reconnect. Racing `signal` also
+        // wakes immediately when an attempt ends (even with stallTimeoutMs=0)
+        // so `finally` tears down the underlying gRPC subscription right away.
+        const result = await nextOrStallOrAbort(
+          iterator,
+          stallTimeoutMs,
+          signal
+        );
+        if (result === ABORTED || signal.aborted || result.done) {
           return;
         }
         const proto = result.value;
@@ -185,23 +258,27 @@ export class EventsResource {
         // (heartbeats, cursor-only) are exactly the liveness signal an idle
         // stream has, and a mapper gap must not hide server activity.
         onActivity?.();
-        if (proto.cursor) {
-          onCursor(proto.cursor.value);
-        }
         const event = mapEvent(proto);
         if (event) {
           yield event;
+        } else if (proto.cursor?.value) {
+          onUnmappedCursor(proto.cursor.value);
         }
       }
     } catch (err) {
+      if (signal.aborted) {
+        return;
+      }
       throw err instanceof WhatsAppError ? err : fromGrpcError(err);
     } finally {
-      closeSignal.removeEventListener("abort", cancelCall);
-      call.abort();
-      // Let the call's iterator finish its own cleanup. Fire-and-forget: on a
-      // half-open connection return() may only settle at transport timeout,
-      // and reconnection must not wait for a dead socket's teardown.
-      Promise.resolve(iterator.return?.(undefined)).catch(() => undefined);
+      // Cancel the underlying gRPC call. Fire-and-forget: on a half-open
+      // connection return() may only settle at transport timeout, and
+      // reconnection must not wait for a dead socket's teardown.
+      try {
+        Promise.resolve(iterator.return?.(undefined)).catch(() => undefined);
+      } catch {
+        // Ignore synchronous teardown throws from misbehaving sources.
+      }
     }
   }
 }

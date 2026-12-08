@@ -116,12 +116,46 @@ export function retryMiddleware(opts: RetryOptions = {}): ClientMiddleware {
 // ---------------------------------------------------------------------------
 
 /**
+ * Compose a caller `AbortSignal` with a deadline timer using APIs available
+ * across all supported Node >=18 versions (avoiding `AbortSignal.any`, which
+ * was added in Node 18.17).
+ */
+function composeTimeoutSignal(
+  callerSignal: AbortSignal,
+  timeoutMs: number
+): { readonly cleanup: () => void; readonly signal: AbortSignal } {
+  const controller = new AbortController();
+  const onCallerAbort = (): void => {
+    controller.abort(callerSignal.reason);
+  };
+  if (callerSignal.aborted) {
+    onCallerAbort();
+    return { cleanup: () => undefined, signal: controller.signal };
+  }
+  callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    const err = new Error(
+      `The operation was aborted due to timeout (${timeoutMs}ms)`
+    );
+    err.name = "TimeoutError";
+    controller.abort(err);
+  }, timeoutMs);
+  return {
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal.removeEventListener("abort", onCallerAbort);
+    },
+    signal: controller.signal,
+  };
+}
+
+/**
  * Creates a nice-grpc client middleware that sets a default timeout on
- * unary calls via `AbortSignal.timeout()`. Streaming calls are passed
- * through without a timeout to avoid killing long-lived subscriptions.
+ * unary calls. Streaming calls are passed through without a timeout to avoid
+ * killing long-lived subscriptions.
  *
- * If the caller already supplied an `AbortSignal`, the timeout signal is
- * combined with it using `AbortSignal.any()` so that either can cancel.
+ * If the caller already supplied an `AbortSignal`, the timeout is composed
+ * with it so that either can cancel the call (compatible with all Node >=18).
  */
 export function timeoutMiddleware(timeoutMs: number): ClientMiddleware {
   return async function* timeoutMw(call, options) {
@@ -132,14 +166,18 @@ export function timeoutMiddleware(timeoutMs: number): ClientMiddleware {
 
     if (options.signal) {
       // Preserve the caller's signal while adding the timeout.
-      const combined = AbortSignal.any([
+      const { signal, cleanup } = composeTimeoutSignal(
         options.signal,
-        AbortSignal.timeout(timeoutMs),
-      ]);
-      return yield* call.next(call.request, {
-        ...options,
-        signal: combined,
-      });
+        timeoutMs
+      );
+      try {
+        return yield* call.next(call.request, {
+          ...options,
+          signal,
+        });
+      } finally {
+        cleanup();
+      }
     }
 
     return yield* call.next(call.request, {
