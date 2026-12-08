@@ -1,8 +1,8 @@
 version: v2
 inputs:
-  # Pinned BSR commit (main @ spectrum-whatsapp-business 5a165dd).
+  # Pinned BSR commit (main @ spectrum-whatsapp-business 326052e).
   # To pick up schema changes: update the ref, run `bun run generate`, commit both.
-  - module: buf.build/photon-hq/whatsapp:96a71c4136794f9aa60ad9a654022919
+  - module: buf.build/photon-hq/whatsapp:5db2a873c955491b9218e64f0ee4a845
 plugins:
   - local: protoc-gen-ts_proto
     out: src/generated
