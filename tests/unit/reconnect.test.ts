@@ -117,6 +117,239 @@ describe("withResumableReconnect", () => {
 
     expect(items.map((i) => i.value)).toEqual([1, 2, 3, 10]);
   });
+
+  it("runs catch-up on initial connect when a cursor is already set", async () => {
+    const order: string[] = [];
+    let lastCursor: string | undefined = "c0";
+
+    const stream = withResumableReconnect<{ value: number; cursor: string }>(
+      () => ({
+        async *[Symbol.asyncIterator]() {
+          order.push("live-start");
+          yield { value: 2, cursor: "c2" }; // overlaps catch-up
+          yield { value: 3, cursor: "c3" }; // new live event
+        },
+      }),
+      async (cursor) => {
+        order.push(`fetch:${cursor}`);
+        return {
+          events: [
+            { value: 1, cursor: "c1" },
+            { value: 2, cursor: "c2" },
+          ],
+          hasMore: false,
+          nextCursor: "c2",
+        };
+      },
+      () => lastCursor,
+      { maxAttempts: 0 },
+      {
+        advanceCursor: (cursor) => {
+          lastCursor = cursor;
+        },
+        getEventCursor: (item) => item.cursor,
+      }
+    );
+
+    const items: { value: number; cursor: string }[] = [];
+    for await (const item of stream) {
+      items.push(item);
+    }
+
+    // Live subscription is primed before fetchMissed runs, overlapping c2
+    // is emitted once, and live c3 advances the cursor to "c3".
+    expect(order).toEqual(["live-start", "fetch:c0"]);
+    expect(items.map((i) => i.value)).toEqual([1, 2, 3]);
+    expect(lastCursor).toBe("c3");
+  });
+
+  it("retries transient fetchMissed errors through backoff without dropping the gap", async () => {
+    const causes: unknown[] = [];
+    const fetchCursors: string[] = [];
+    let lastCursor: string | undefined = "c0";
+    let fetchCalls = 0;
+
+    const stream = withResumableReconnect<{ value: number; cursor: string }>(
+      () => ({
+        async *[Symbol.asyncIterator]() {
+          yield { value: 3, cursor: "c3" };
+        },
+      }),
+      async (cursor) => {
+        fetchCalls += 1;
+        fetchCursors.push(cursor);
+        if (fetchCalls === 1) {
+          throw new Error("transient unavailable");
+        }
+        return {
+          events: [
+            { value: 1, cursor: "c1" },
+            { value: 2, cursor: "c2" },
+          ],
+          hasMore: false,
+          nextCursor: "c2",
+        };
+      },
+      () => lastCursor,
+      {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        maxAttempts: 2,
+        onReconnect: (_attempt, cause) => {
+          causes.push(cause);
+        },
+      },
+      {
+        advanceCursor: (cursor) => {
+          lastCursor = cursor;
+        },
+        getEventCursor: (item) => item.cursor,
+      }
+    );
+
+    const items: { value: number; cursor: string }[] = [];
+    for await (const item of stream) {
+      items.push(item);
+      if (items.length === 3) {
+        break;
+      }
+    }
+
+    expect(items.map((i) => i.value)).toEqual([1, 2, 3]);
+    expect(fetchCursors).toEqual(["c0", "c0"]);
+    expect(causes.length).toBe(1);
+    expect((causes[0] as Error).message).toBe("transient unavailable");
+  });
+
+  it("stops paginating if a buggy server returns a non-advancing cursor", async () => {
+    let fetchCalls = 0;
+    const stream = withResumableReconnect<{ value: number; cursor: string }>(
+      () => ({
+        async *[Symbol.asyncIterator]() {
+          // empty live stream
+        },
+      }),
+      async (cursor) => {
+        fetchCalls += 1;
+        return {
+          events: [{ value: 1, cursor }],
+          hasMore: true,
+          nextCursor: cursor,
+        };
+      },
+      () => "c0",
+      { maxAttempts: 0 },
+      { getEventCursor: (item) => item.cursor }
+    );
+
+    const items: { value: number; cursor: string }[] = [];
+    for await (const item of stream) {
+      items.push(item);
+    }
+
+    expect(fetchCalls).toBe(1);
+    expect(items.map((i) => i.value)).toEqual([1]);
+  });
+
+  it("resets consecutive failure budget when catch-up pages make forward progress", async () => {
+    let lastCursor = "c0";
+    const fetchLog: string[] = [];
+    const failedOnce = new Set<string>();
+
+    const stream = withResumableReconnect<{ value: number; cursor: string }>(
+      () => ({
+        async *[Symbol.asyncIterator]() {
+          yield { value: 4, cursor: "c4" };
+        },
+      }),
+      async (cursor) => {
+        fetchLog.push(cursor);
+        // Fail transiently ONCE on both c1 and c2: with maxAttempts: 1, this
+        // only completes if page progress resets consecutiveFailures.
+        if ((cursor === "c1" || cursor === "c2") && !failedOnce.has(cursor)) {
+          failedOnce.add(cursor);
+          throw new Error(`transient error at ${cursor}`);
+        }
+        if (cursor === "c0") {
+          return {
+            events: [{ value: 1, cursor: "c1" }],
+            hasMore: true,
+            nextCursor: "c1",
+          };
+        }
+        if (cursor === "c1") {
+          return {
+            events: [{ value: 2, cursor: "c2" }],
+            hasMore: true,
+            nextCursor: "c2",
+          };
+        }
+        if (cursor === "c2") {
+          return {
+            events: [{ value: 3, cursor: "c3" }],
+            hasMore: false,
+            nextCursor: "c3",
+          };
+        }
+        return { events: [], hasMore: false };
+      },
+      () => lastCursor,
+      {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        maxAttempts: 1,
+      },
+      {
+        advanceCursor: (cursor) => {
+          lastCursor = cursor;
+        },
+        getEventCursor: (item) => item.cursor,
+      }
+    );
+
+    const items: { value: number; cursor: string }[] = [];
+    for await (const item of stream) {
+      items.push(item);
+      if (items.length === 4) {
+        break;
+      }
+    }
+
+    expect(items.map((i) => i.value)).toEqual([1, 2, 3, 4]);
+    expect(fetchLog).toEqual(["c0", "c1", "c1", "c2", "c2"]);
+  });
+
+  it("keeps seenCursors intact across cursorless live frames and dedupes resumeCursor itself", async () => {
+    const stream = withResumableReconnect<{ value: number; cursor?: string }>(
+      () => ({
+        async *[Symbol.asyncIterator]() {
+          // Cursorless live frame before overlapping frames must not wipe dedup set.
+          yield { value: 100 };
+          // Replayed resumeCursor itself must also be deduplicated.
+          yield { value: 0, cursor: "c0" };
+          // Overlapping catch-up frame must still be deduplicated.
+          yield { value: 1, cursor: "c1" };
+          // Genuine new live frame past overlap horizon.
+          yield { value: 2, cursor: "c2" };
+        },
+      }),
+      async () => ({
+        events: [{ value: 1, cursor: "c1" }],
+        hasMore: false,
+        nextCursor: "c1",
+      }),
+      () => "c0",
+      { maxAttempts: 0 },
+      { getEventCursor: (item) => item.cursor }
+    );
+
+    const items: { value: number; cursor?: string }[] = [];
+    for await (const item of stream) {
+      items.push(item);
+    }
+
+    expect(items.map((i) => i.value)).toEqual([1, 100, 2]);
+  });
 });
 
 describe("reconnect cancellation", () => {
@@ -180,6 +413,7 @@ describe("reconnect cancellation", () => {
   it("terminates while a gap-fill is still in flight", async () => {
     const controller = new AbortController();
     let created = 0;
+    let cursor: string | undefined;
     let fetchMissedSignal: AbortSignal | undefined;
 
     const stream = withResumableReconnect<number>(
@@ -189,6 +423,7 @@ describe("reconnect cancellation", () => {
           async *[Symbol.asyncIterator]() {
             // One event, then a disconnect — so the next iteration is a
             // reconnect, which is the path that gap-fills.
+            cursor = "cursor-1";
             yield 1;
           },
         };
@@ -198,7 +433,7 @@ describe("reconnect cancellation", () => {
         // Never settles: the call the loop cannot see the end of.
         return new Promise<number[]>(() => undefined);
       },
-      () => "cursor-1",
+      () => cursor,
       {
         initialDelay: RETRY_DELAY_MS,
         maxDelay: RETRY_DELAY_MS,
@@ -224,6 +459,45 @@ describe("reconnect cancellation", () => {
     // No live stream is opened after the abort, either.
     await delay(POST_ABORT_WINDOW_MS);
     expect(created).toBe(createdAtAbort);
+  });
+
+  it("terminates while an initial-connect cursor catch-up is still in flight", async () => {
+    const controller = new AbortController();
+    let fetchMissedSignal: AbortSignal | undefined;
+    let liveClosed = false;
+
+    const stream = withResumableReconnect<number>(
+      () => ({
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => new Promise<IteratorResult<number>>(() => undefined),
+            return: () => {
+              liveClosed = true;
+              return Promise.resolve({ done: true as const, value: undefined });
+            },
+          };
+        },
+      }),
+      (_cursor, signal) => {
+        fetchMissedSignal = signal;
+        return new Promise<number[]>(() => undefined);
+      },
+      () => "cursor-0",
+      {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        signal: controller.signal,
+      }
+    );
+
+    const iterator = stream[Symbol.asyncIterator]();
+    const pending = iterator.next();
+    await delay(SETTLE_WINDOW_MS);
+
+    controller.abort();
+    expect((await pending).done).toBe(true);
+    expect(fetchMissedSignal?.aborted).toBe(true);
+    expect(liveClosed).toBe(true);
   });
 
   it("does not fire onReconnect when aborted before the callback", async () => {

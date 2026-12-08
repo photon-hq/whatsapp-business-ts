@@ -650,3 +650,387 @@ describe("EventsResource.subscribe cancels the calls it drops", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Paginated catch-up, initial cursor resume, live-first dedup, transient retry
+// ---------------------------------------------------------------------------
+
+describe("EventsResource.subscribe resumable cursor catch-up", () => {
+  it("paginates >100 missed events on initial connect with cursor and transitions to live", async () => {
+    const allMissed = Array.from({ length: 250 }, (_, idx) =>
+      messageFrame(`missed-${idx + 1}`, `evt:${idx + 1}`)
+    );
+    const seenRequests: Array<{ cursor: string; limit?: number }> = [];
+
+    const client = {
+      subscribeEvents: () =>
+        (async function* () {
+          // Overlapping event from the end of catch-up + one brand-new live event.
+          yield messageFrame("missed-250", "evt:250");
+          yield messageFrame("live-251", "evt:251");
+        })(),
+      fetchMissedEvents: async (request: {
+        cursor: { value: string };
+        limit?: number;
+      }) => {
+        seenRequests.push({
+          cursor: request.cursor.value,
+          limit: request.limit,
+        });
+        const after = Number.parseInt(request.cursor.value.slice(4), 10);
+        const limit = request.limit ?? 100;
+        return {
+          events: allMissed.slice(after, after + limit),
+        };
+      },
+    } as unknown as MessageServiceClient;
+
+    const ids = await surfacedIds(
+      new EventsResource(client).subscribe({
+        cursor: "evt:0",
+        reconnect: noReconnect,
+        stallTimeoutMs: 0,
+      })
+    );
+
+    expect(seenRequests).toEqual([
+      { cursor: "evt:0", limit: 100 },
+      { cursor: "evt:100", limit: 100 },
+      { cursor: "evt:200", limit: 100 },
+    ]);
+    expect(ids).toHaveLength(251);
+    expect(ids[0]).toBe("missed-1");
+    expect(ids[249]).toBe("missed-250");
+    expect(ids[250]).toBe("live-251");
+  });
+
+  it("handles exact multiples of the page size (100 then 0) without losing live events", async () => {
+    const allMissed = Array.from({ length: 100 }, (_, idx) =>
+      messageFrame(`missed-${idx + 1}`, `evt:${idx + 1}`)
+    );
+    const seenCursors: string[] = [];
+
+    const client = {
+      subscribeEvents: () =>
+        (async function* () {
+          yield messageFrame("live-101", "evt:101");
+        })(),
+      fetchMissedEvents: async (request: {
+        cursor: { value: string };
+        limit?: number;
+      }) => {
+        seenCursors.push(request.cursor.value);
+        const after = Number.parseInt(request.cursor.value.slice(4), 10);
+        const limit = request.limit ?? 100;
+        return { events: allMissed.slice(after, after + limit) };
+      },
+    } as unknown as MessageServiceClient;
+
+    const ids = await surfacedIds(
+      new EventsResource(client).subscribe({
+        cursor: "evt:0",
+        reconnect: noReconnect,
+        stallTimeoutMs: 0,
+      })
+    );
+
+    expect(seenCursors).toEqual(["evt:0", "evt:100"]);
+    expect(ids).toHaveLength(101);
+    expect(ids[99]).toBe("missed-100");
+    expect(ids[100]).toBe("live-101");
+  });
+
+  it("retries transient fetchMissed failure mid-pagination without skipping missed events or advancing cursor from primed live frames", async () => {
+    const allMissed = Array.from({ length: 150 }, (_, idx) =>
+      messageFrame(`missed-${idx + 1}`, `evt:${idx + 1}`)
+    );
+    let page2Attempts = 0;
+    const reconnectCauses: unknown[] = [];
+    const seenCursors: string[] = [];
+
+    const client = {
+      subscribeEvents: () =>
+        (async function* () {
+          // Arrives immediately while catch-up is still running — its cursor
+          // must NOT overwrite lastCursor when page 2 fails transiently!
+          yield messageFrame("live-200", "evt:200");
+        })(),
+      fetchMissedEvents: async (request: {
+        cursor: { value: string };
+        limit?: number;
+      }) => {
+        seenCursors.push(request.cursor.value);
+        const after = Number.parseInt(request.cursor.value.slice(4), 10);
+        if (after === 100 && page2Attempts === 0) {
+          page2Attempts += 1;
+          throw new Error("503 unavailable");
+        }
+        const limit = request.limit ?? 100;
+        return { events: allMissed.slice(after, after + limit) };
+      },
+    } as unknown as MessageServiceClient;
+
+    const ids: string[] = [];
+    const stream = new EventsResource(client).subscribe({
+      cursor: "evt:0",
+      reconnect: {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        maxAttempts: 2,
+        onReconnect: (_attempt, cause) => {
+          reconnectCauses.push(cause);
+        },
+      },
+      stallTimeoutMs: 0,
+    });
+    for await (const event of stream) {
+      if (event.type === "message") {
+        ids.push(event.message.id);
+      }
+      if (ids.length === 151) {
+        break;
+      }
+    }
+
+    // Page 1 succeeded (evt:1..100), page 2 failed transiently -> retry resumed
+    // cleanly from evt:100 (NOT evt:0 and NOT evt:200 from primed live frame).
+    expect(seenCursors).toEqual(["evt:0", "evt:100", "evt:100"]);
+    expect(reconnectCauses).toHaveLength(1);
+    expect(ids).toHaveLength(151);
+    expect(ids[0]).toBe("missed-1");
+    expect(ids[99]).toBe("missed-100");
+    expect(ids[100]).toBe("missed-101");
+    expect(ids[149]).toBe("missed-150");
+    expect(ids[150]).toBe("live-200");
+  });
+
+  it("does not regress lastCursor when an overlapping live frame arrives after catch-up", async () => {
+    const seenCursors: string[] = [];
+    let subscribeAttempt = 0;
+
+    const client = {
+      subscribeEvents: () => {
+        subscribeAttempt += 1;
+        if (subscribeAttempt === 1) {
+          return (async function* () {
+            // Live replays evt:2 (already in catch-up evt:1..3), then drops.
+            yield messageFrame("msg-2", "evt:2");
+            throw new Error("disconnect after overlap");
+          })();
+        }
+        if (subscribeAttempt === 2) {
+          return (async function* () {
+            yield messageFrame("msg-4", "evt:4");
+          })();
+        }
+        return (async function* () {
+          // ends immediately so maxAttempts terminates
+        })();
+      },
+      fetchMissedEvents: async (request: { cursor: { value: string } }) => {
+        seenCursors.push(request.cursor.value);
+        if (request.cursor.value === "evt:0") {
+          return {
+            events: [
+              messageFrame("msg-1", "evt:1"),
+              messageFrame("msg-2", "evt:2"),
+              messageFrame("msg-3", "evt:3"),
+            ],
+          };
+        }
+        return { events: [] };
+      },
+    } as unknown as MessageServiceClient;
+
+    const ids: string[] = [];
+    for await (const event of new EventsResource(client).subscribe({
+      cursor: "evt:0",
+      reconnect: {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        maxAttempts: 1,
+      },
+      stallTimeoutMs: 0,
+    })) {
+      if (event.type === "message") {
+        ids.push(event.message.id);
+      }
+    }
+
+    // Second fetchMissed MUST resume from evt:3 (not regressed evt:2), and
+    // once live delivers new evt:4 the next reconnect resumes from evt:4.
+    expect(seenCursors).toEqual(["evt:0", "evt:3", "evt:4"]);
+    expect(ids).toEqual(["msg-1", "msg-2", "msg-3", "msg-4"]);
+  });
+
+  it("aborts a stale subscribeEvents stream on catch-up failure so late frames cannot overwrite lastCursor", async () => {
+    const seenCursors: string[] = [];
+    const attemptSignals: (AbortSignal | undefined)[] = [];
+    let attempt1ReturnCalled = false;
+    let emitLateFrameOnAttempt1: ((frame: unknown) => void) | undefined;
+    let subscribeAttempt = 0;
+    let fetchCalls = 0;
+
+    const client = {
+      subscribeEvents: (
+        _request: unknown,
+        callOpts?: { signal?: AbortSignal }
+      ) => {
+        subscribeAttempt += 1;
+        attemptSignals.push(callOpts?.signal);
+        if (subscribeAttempt === 1) {
+          // Deliberately ignores callOpts.signal on `next()` to prove `_mapStream`
+          // itself aborts the wait, calls `return()`, and rejects late frames.
+          return {
+            [Symbol.asyncIterator]: () => ({
+              next: () =>
+                new Promise<IteratorResult<unknown>>((resolve) => {
+                  emitLateFrameOnAttempt1 = (frame) =>
+                    resolve({ value: frame, done: false });
+                }),
+              return: () => {
+                attempt1ReturnCalled = true;
+                return Promise.resolve({ value: undefined, done: true });
+              },
+            }),
+          };
+        }
+        return (async function* () {
+          yield messageFrame("live-51", "evt:51");
+        })();
+      },
+      fetchMissedEvents: async (request: { cursor: { value: string } }) => {
+        fetchCalls += 1;
+        seenCursors.push(request.cursor.value);
+        if (fetchCalls === 1) {
+          throw new Error("503 transient fetchMissed error");
+        }
+        return {
+          events: [
+            messageFrame("missed-1", "evt:1"),
+            messageFrame("missed-50", "evt:50"),
+          ],
+        };
+      },
+    } as unknown as MessageServiceClient;
+
+    const ids: string[] = [];
+    const stream = new EventsResource(client).subscribe({
+      cursor: "evt:0",
+      reconnect: {
+        initialDelay: 25,
+        maxDelay: 25,
+        maxAttempts: 2,
+        onReconnect: () => {
+          // Simulate a late frame arriving on the stale attempt-1 gRPC stream
+          // during backoff. It must NOT overwrite `lastCursor` to "evt:50".
+          emitLateFrameOnAttempt1?.(messageFrame("stale-50", "evt:50"));
+        },
+      },
+      stallTimeoutMs: 0,
+    });
+
+    for await (const event of stream) {
+      if (event.type === "message") {
+        ids.push(event.message.id);
+      }
+      if (ids.length === 3) {
+        break;
+      }
+    }
+
+    expect(attemptSignals[0]?.aborted).toBe(true);
+    expect(attempt1ReturnCalled).toBe(true);
+    expect(seenCursors).toEqual(["evt:0", "evt:0"]);
+    expect(ids).toEqual(["missed-1", "missed-50", "live-51"]);
+  });
+
+  it("closes the underlying subscribeEvents iterator immediately on close() even when stallTimeoutMs is 0", async () => {
+    let returnCalled = false;
+    let passedSignal: AbortSignal | undefined;
+
+    const client = {
+      subscribeEvents: (
+        _request: unknown,
+        callOpts?: { signal?: AbortSignal }
+      ) => {
+        passedSignal = callOpts?.signal;
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: () => hangForever(),
+            return: () => {
+              returnCalled = true;
+              return Promise.resolve({ value: undefined, done: true });
+            },
+          }),
+        };
+      },
+      fetchMissedEvents: async () => ({ events: [] }),
+    } as unknown as MessageServiceClient;
+
+    const stream = new EventsResource(client).subscribe({
+      reconnect: { maxAttempts: 0 },
+      stallTimeoutMs: 0,
+    });
+    const iter = stream[Symbol.asyncIterator]();
+    const pending = iter.next();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    await stream.close();
+    const result = await pending;
+
+    expect(result.done).toBe(true);
+    expect(passedSignal?.aborted).toBe(true);
+    expect(returnCalled).toBe(true);
+  });
+
+  it("ignores empty cursor strings on options and incoming frames without clearing lastCursor", async () => {
+    const seenCursors: string[] = [];
+    let subscribeAttempt = 0;
+
+    const client = {
+      subscribeEvents: () => {
+        subscribeAttempt += 1;
+        if (subscribeAttempt === 1) {
+          return (async function* () {
+            yield messageFrame("msg-1", "evt:1");
+            // Empty cursor values on both mapped and unmapped frames must NOT wipe evt:1.
+            yield { cursor: { value: "" }, heartbeat: {} };
+            yield messageFrame("msg-empty-cursor", "");
+            throw new Error("disconnect after empty cursor frames");
+          })();
+        }
+        return (async function* () {
+          // ends immediately
+        })();
+      },
+      fetchMissedEvents: async (request: { cursor: { value: string } }) => {
+        seenCursors.push(request.cursor.value);
+        if (request.cursor.value === "evt:1") {
+          return { events: [messageFrame("missed-2", "evt:2")] };
+        }
+        return { events: [] };
+      },
+    } as unknown as MessageServiceClient;
+
+    const ids: string[] = [];
+    for await (const event of new EventsResource(client).subscribe({
+      cursor: "",
+      reconnect: {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        maxAttempts: 1,
+      },
+      stallTimeoutMs: 0,
+    })) {
+      if (event.type === "message") {
+        ids.push(event.message.id);
+      }
+    }
+
+    // Initial `cursor: ""` must NOT trigger fetchMissed(""); after disconnect,
+    // fetchMissed must resume from "evt:1" (then advance to "evt:2").
+    expect(seenCursors[0]).toBe("evt:1");
+    expect(ids).toEqual(["msg-1", "msg-empty-cursor", "missed-2"]);
+  });
+});
