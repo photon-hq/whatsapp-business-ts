@@ -26,6 +26,10 @@ export interface StreamCursor {
 
 /** Contact information from webhook contacts array. */
 export interface Contact {
+  /**
+   * The contact's phone number. Empty when Meta doesn't share it, as for
+   * InboundMessage.from.
+   */
   waId: string;
   name?: string | undefined;
 }

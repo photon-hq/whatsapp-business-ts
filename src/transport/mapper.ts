@@ -64,7 +64,8 @@ export function mapSendParams(
   params: SendMessageParams
 ): ProtoSendMessageRequest {
   const base: Partial<ProtoSendMessageRequest> = {
-    to: params.to,
+    to: params.to ?? "",
+    recipient: params.recipient,
     replyToMessageId: params.replyTo,
     bizOpaqueCallbackData: params.bizOpaqueCallbackData,
     contacts: [],
@@ -426,6 +427,7 @@ export function mapInboundMessage(proto: ProtoInboundMessage): InboundMessage {
   return {
     id: proto.id,
     from: proto.from,
+    fromUserId: proto.fromUserId,
     timestamp: proto.timestamp ?? new Date(0),
     messageType: proto.type,
     contact: proto.contact
@@ -653,6 +655,7 @@ function mapStatusUpdate(proto: ProtoStatusUpdate): StatusUpdate {
     status: mapMessageStatus(proto.status),
     timestamp: proto.timestamp ?? new Date(0),
     recipientId: proto.recipientId,
+    recipientUserId: proto.recipientUserId,
     conversation: proto.conversation
       ? {
           id: proto.conversation.id,

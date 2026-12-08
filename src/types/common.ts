@@ -83,6 +83,7 @@ export interface FetchMissedResult {
 
 export interface Contact {
   readonly name?: string;
+  /** The contact's phone number. Empty when Meta doesn't share it. */
   readonly waId: string;
 }
 

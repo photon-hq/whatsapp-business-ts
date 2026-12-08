@@ -70,7 +70,17 @@ export function messageStatusToJSON(object: MessageStatus): string {
 }
 
 export interface SendMessageRequest {
+  /**
+   * The recipient's phone number. Leave it empty and set `recipient` to
+   * message a user known only by business-scoped user ID.
+   */
   to: string;
+  /**
+   * The recipient's business-scoped user ID (BSUID), as in
+   * InboundMessage.from_user_id, e.g. "US.13491208655302741918". Sent to
+   * Meta as `recipient`. When `to` is also set, Meta uses `to`.
+   */
+  recipient?: string | undefined;
   text?: TextContent | undefined;
   image?: MediaContent | undefined;
   video?: MediaContent | undefined;
@@ -135,11 +145,24 @@ export interface Event {
 
 export interface InboundMessage {
   id: string;
+  /**
+   * The sender's phone number. Empty when Meta leaves it out, which it does
+   * for a sender with a WhatsApp username whose number it doesn't share with
+   * this business. from_user_id identifies the sender either way.
+   */
   from: string;
   timestamp: Date | undefined;
   type: string;
   contact:
     | Contact
+    | undefined;
+  /**
+   * The sender's business-scoped user ID (BSUID), e.g.
+   * "US.13491208655302741918". Meta sends it with or without `from`. To reply
+   * when `from` is empty, set it as SendMessageRequest.recipient.
+   */
+  fromUserId?:
+    | string
     | undefined;
   /** Content — one is populated based on type. */
   text?: TextContent | undefined;
@@ -169,8 +192,19 @@ export interface InboundMessage {
 export interface StatusUpdate {
   id: string;
   status: MessageStatus;
-  timestamp: Date | undefined;
+  timestamp:
+    | Date
+    | undefined;
+  /**
+   * The recipient's phone number. Empty when the message went to the
+   * recipient's BSUID and Meta doesn't share their number.
+   */
   recipientId: string;
+  /**
+   * The recipient's business-scoped user ID (BSUID). Meta leaves it out of a
+   * failed status for a message sent to a phone number.
+   */
+  recipientUserId?: string | undefined;
   conversation?: Conversation | undefined;
   pricing?: Pricing | undefined;
   errors: Error[];
@@ -487,6 +521,7 @@ export interface Referral {
 function createBaseSendMessageRequest(): SendMessageRequest {
   return {
     to: "",
+    recipient: undefined,
     text: undefined,
     image: undefined,
     video: undefined,
@@ -507,6 +542,9 @@ export const SendMessageRequest: MessageFns<SendMessageRequest> = {
   encode(message: SendMessageRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     if (message.to !== "") {
       writer.uint32(10).string(message.to);
+    }
+    if (message.recipient !== undefined) {
+      writer.uint32(18).string(message.recipient);
     }
     if (message.text !== undefined) {
       TextContent.encode(message.text, writer.uint32(82).fork()).join();
@@ -563,6 +601,14 @@ export const SendMessageRequest: MessageFns<SendMessageRequest> = {
           }
 
           message.to = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.recipient = reader.string();
           continue;
         }
         case 10: {
@@ -681,6 +727,7 @@ export const SendMessageRequest: MessageFns<SendMessageRequest> = {
   fromJSON(object: any): SendMessageRequest {
     return {
       to: isSet(object.to) ? globalThis.String(object.to) : "",
+      recipient: isSet(object.recipient) ? globalThis.String(object.recipient) : undefined,
       text: isSet(object.text) ? TextContent.fromJSON(object.text) : undefined,
       image: isSet(object.image) ? MediaContent.fromJSON(object.image) : undefined,
       video: isSet(object.video) ? MediaContent.fromJSON(object.video) : undefined,
@@ -711,6 +758,9 @@ export const SendMessageRequest: MessageFns<SendMessageRequest> = {
     const obj: any = {};
     if (message.to !== "") {
       obj.to = message.to;
+    }
+    if (message.recipient !== undefined) {
+      obj.recipient = message.recipient;
     }
     if (message.text !== undefined) {
       obj.text = TextContent.toJSON(message.text);
@@ -760,6 +810,7 @@ export const SendMessageRequest: MessageFns<SendMessageRequest> = {
   fromPartial(object: DeepPartial<SendMessageRequest>): SendMessageRequest {
     const message = createBaseSendMessageRequest();
     message.to = object.to ?? "";
+    message.recipient = object.recipient ?? undefined;
     message.text = (object.text !== undefined && object.text !== null)
       ? TextContent.fromPartial(object.text)
       : undefined;
@@ -1408,6 +1459,7 @@ function createBaseInboundMessage(): InboundMessage {
     timestamp: undefined,
     type: "",
     contact: undefined,
+    fromUserId: undefined,
     text: undefined,
     image: undefined,
     video: undefined,
@@ -1443,6 +1495,9 @@ export const InboundMessage: MessageFns<InboundMessage> = {
     }
     if (message.contact !== undefined) {
       Contact.encode(message.contact, writer.uint32(42).fork()).join();
+    }
+    if (message.fromUserId !== undefined) {
+      writer.uint32(50).string(message.fromUserId);
     }
     if (message.text !== undefined) {
       TextContent.encode(message.text, writer.uint32(82).fork()).join();
@@ -1540,6 +1595,14 @@ export const InboundMessage: MessageFns<InboundMessage> = {
           }
 
           message.contact = Contact.decode(reader, reader.uint32());
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.fromUserId = reader.string();
           continue;
         }
         case 10: {
@@ -1686,6 +1749,11 @@ export const InboundMessage: MessageFns<InboundMessage> = {
       timestamp: isSet(object.timestamp) ? fromJsonTimestamp(object.timestamp) : undefined,
       type: isSet(object.type) ? globalThis.String(object.type) : "",
       contact: isSet(object.contact) ? Contact.fromJSON(object.contact) : undefined,
+      fromUserId: isSet(object.fromUserId)
+        ? globalThis.String(object.fromUserId)
+        : isSet(object.from_user_id)
+        ? globalThis.String(object.from_user_id)
+        : undefined,
       text: isSet(object.text) ? TextContent.fromJSON(object.text) : undefined,
       image: isSet(object.image) ? InboundMediaContent.fromJSON(object.image) : undefined,
       video: isSet(object.video) ? InboundMediaContent.fromJSON(object.video) : undefined,
@@ -1723,6 +1791,9 @@ export const InboundMessage: MessageFns<InboundMessage> = {
     }
     if (message.contact !== undefined) {
       obj.contact = Contact.toJSON(message.contact);
+    }
+    if (message.fromUserId !== undefined) {
+      obj.fromUserId = message.fromUserId;
     }
     if (message.text !== undefined) {
       obj.text = TextContent.toJSON(message.text);
@@ -1787,6 +1858,7 @@ export const InboundMessage: MessageFns<InboundMessage> = {
     message.contact = (object.contact !== undefined && object.contact !== null)
       ? Contact.fromPartial(object.contact)
       : undefined;
+    message.fromUserId = object.fromUserId ?? undefined;
     message.text = (object.text !== undefined && object.text !== null)
       ? TextContent.fromPartial(object.text)
       : undefined;
@@ -1841,6 +1913,7 @@ function createBaseStatusUpdate(): StatusUpdate {
     status: 0,
     timestamp: undefined,
     recipientId: "",
+    recipientUserId: undefined,
     conversation: undefined,
     pricing: undefined,
     errors: [],
@@ -1861,6 +1934,9 @@ export const StatusUpdate: MessageFns<StatusUpdate> = {
     }
     if (message.recipientId !== "") {
       writer.uint32(34).string(message.recipientId);
+    }
+    if (message.recipientUserId !== undefined) {
+      writer.uint32(42).string(message.recipientUserId);
     }
     if (message.conversation !== undefined) {
       Conversation.encode(message.conversation, writer.uint32(82).fork()).join();
@@ -1916,6 +1992,14 @@ export const StatusUpdate: MessageFns<StatusUpdate> = {
           message.recipientId = reader.string();
           continue;
         }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.recipientUserId = reader.string();
+          continue;
+        }
         case 10: {
           if (tag !== 82) {
             break;
@@ -1967,6 +2051,11 @@ export const StatusUpdate: MessageFns<StatusUpdate> = {
         : isSet(object.recipient_id)
         ? globalThis.String(object.recipient_id)
         : "",
+      recipientUserId: isSet(object.recipientUserId)
+        ? globalThis.String(object.recipientUserId)
+        : isSet(object.recipient_user_id)
+        ? globalThis.String(object.recipient_user_id)
+        : undefined,
       conversation: isSet(object.conversation) ? Conversation.fromJSON(object.conversation) : undefined,
       pricing: isSet(object.pricing) ? Pricing.fromJSON(object.pricing) : undefined,
       errors: globalThis.Array.isArray(object?.errors) ? object.errors.map((e: any) => Error.fromJSON(e)) : [],
@@ -1992,6 +2081,9 @@ export const StatusUpdate: MessageFns<StatusUpdate> = {
     if (message.recipientId !== "") {
       obj.recipientId = message.recipientId;
     }
+    if (message.recipientUserId !== undefined) {
+      obj.recipientUserId = message.recipientUserId;
+    }
     if (message.conversation !== undefined) {
       obj.conversation = Conversation.toJSON(message.conversation);
     }
@@ -2016,6 +2108,7 @@ export const StatusUpdate: MessageFns<StatusUpdate> = {
     message.status = object.status ?? 0;
     message.timestamp = object.timestamp ?? undefined;
     message.recipientId = object.recipientId ?? "";
+    message.recipientUserId = object.recipientUserId ?? undefined;
     message.conversation = (object.conversation !== undefined && object.conversation !== null)
       ? Conversation.fromPartial(object.conversation)
       : undefined;

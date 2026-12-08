@@ -157,10 +157,26 @@ export type MessageContent =
 // ---------------------------------------------------------------------------
 
 export type SendMessageParams = {
-  readonly to: string;
   readonly replyTo?: string;
   readonly bizOpaqueCallbackData?: string;
-} & MessageContent;
+} & (
+  | {
+      /** The recipient's phone number. */
+      readonly to: string;
+      /** The recipient's business-scoped user ID. Meta uses `to` instead. */
+      readonly recipient?: string;
+    }
+  | {
+      /** The recipient's phone number, if known. Meta uses it over `recipient`. */
+      readonly to?: string;
+      /**
+       * The recipient's business-scoped user ID (an inbound message's
+       * `fromUserId`), for a user whose phone number Meta doesn't share.
+       */
+      readonly recipient: string;
+    }
+) &
+  MessageContent;
 
 export interface SendMessageResult {
   readonly messageId: string;
