@@ -635,7 +635,12 @@ describe("EventsResource.subscribe cancels the calls it drops", () => {
       );
       expect((await pending).done).toBe(true);
     } finally {
-      backend.stop();
+      try {
+        await stream.close();
+        await pending;
+      } finally {
+        backend.stop();
+      }
     }
   });
 });
