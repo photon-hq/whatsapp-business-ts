@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  type FetchMissedPage,
   withReconnect,
   withResumableReconnect,
 } from "../../src/streaming/reconnect.ts";
@@ -221,12 +222,13 @@ describe("withResumableReconnect", () => {
     expect((causes[0] as Error).message).toBe("transient unavailable");
   });
 
-  it("stops paginating if a buggy server returns a non-advancing cursor", async () => {
+  it("rejects a full page with a non-advancing cursor instead of advancing past unread events", async () => {
     let fetchCalls = 0;
+    const causes: unknown[] = [];
     const stream = withResumableReconnect<{ value: number; cursor: string }>(
       () => ({
         async *[Symbol.asyncIterator]() {
-          // empty live stream
+          yield { value: 99, cursor: "c99" };
         },
       }),
       async (cursor) => {
@@ -238,7 +240,14 @@ describe("withResumableReconnect", () => {
         };
       },
       () => "c0",
-      { maxAttempts: 0 },
+      {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        maxAttempts: 1,
+        onReconnect: (_attempt, cause) => {
+          causes.push(cause);
+        },
+      },
       { getEventCursor: (item) => item.cursor }
     );
 
@@ -247,8 +256,103 @@ describe("withResumableReconnect", () => {
       items.push(item);
     }
 
-    expect(fetchCalls).toBe(1);
-    expect(items.map((i) => i.value)).toEqual([1]);
+    // Attempt 1 + 1 retry = 2 calls; neither delivered the corrupt page nor
+    // advanced onto live `c99`.
+    expect(fetchCalls).toBe(2);
+    expect(items).toEqual([]);
+    expect(causes).toHaveLength(1);
+    expect((causes[0] as Error).message).toContain("without advancing cursor");
+  });
+
+  it("does not reset retry budget when live stream only replays deduplicated resume cursor", async () => {
+    let attempts = 0;
+    const stream = withResumableReconnect<{ value: number; cursor: string }>(
+      () => {
+        attempts += 1;
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { value: 0, cursor: "c0" };
+            throw new Error("disconnect after duplicate replay");
+          },
+        };
+      },
+      async () => ({ events: [], hasMore: false }),
+      () => "c0",
+      {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        maxAttempts: 1,
+      },
+      { getEventCursor: (item) => item.cursor }
+    );
+
+    const items: { value: number; cursor: string }[] = [];
+    for await (const item of stream) {
+      items.push(item);
+    }
+
+    // Initial attempt + 1 retry = 2 attempts; duplicate c0 did NOT reset maxAttempts.
+    expect(attempts).toBe(2);
+    expect(items).toEqual([]);
+  });
+
+  it("bounds a hanging catch-up page with catchUpPageTimeoutMs and triggers reconnect", async () => {
+    let fetchCalls = 0;
+    const causes: unknown[] = [];
+
+    const stream = withResumableReconnect<{ value: number; cursor: string }>(
+      () => ({
+        async *[Symbol.asyncIterator]() {
+          yield { value: 2, cursor: "c2" };
+        },
+      }),
+      (_cursor, signal) => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          // First catch-up call hangs forever until page timeout aborts it.
+          return new Promise<
+            FetchMissedPage<{ value: number; cursor: string }>
+          >((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => reject(signal.reason ?? new Error("aborted")),
+              { once: true }
+            );
+          });
+        }
+        return Promise.resolve({
+          events: [{ value: 1, cursor: "c1" }],
+          hasMore: false,
+          nextCursor: "c1",
+        });
+      },
+      () => "c0",
+      {
+        initialDelay: RETRY_DELAY_MS,
+        maxDelay: RETRY_DELAY_MS,
+        maxAttempts: 1,
+        onReconnect: (_attempt, cause) => {
+          causes.push(cause);
+        },
+      },
+      {
+        catchUpPageTimeoutMs: 25,
+        getEventCursor: (item) => item.cursor,
+      }
+    );
+
+    const items: { value: number; cursor: string }[] = [];
+    for await (const item of stream) {
+      items.push(item);
+      if (items.length === 2) {
+        break;
+      }
+    }
+
+    expect(fetchCalls).toBe(2);
+    expect(causes).toHaveLength(1);
+    expect((causes[0] as Error).name).toBe("TimeoutError");
+    expect(items.map((i) => i.value)).toEqual([1, 2]);
   });
 
   it("resets consecutive failure budget when catch-up pages make forward progress", async () => {

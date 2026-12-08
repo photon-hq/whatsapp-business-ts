@@ -12,6 +12,7 @@ import {
 } from "../../src/generated/photon/whatsapp/v1/message_service.ts";
 import { EventsResource } from "../../src/resources/events.ts";
 import type { MessageServiceClient } from "../../src/transport/grpc-client.ts";
+import { timeoutMiddleware } from "../../src/transport/middleware.ts";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -1032,5 +1033,47 @@ describe("EventsResource.subscribe resumable cursor catch-up", () => {
     // fetchMissed must resume from "evt:1" (then advance to "evt:2").
     expect(seenCursors[0]).toBe("evt:1");
     expect(ids).toEqual(["msg-1", "msg-empty-cursor", "missed-2"]);
+  });
+
+  it("composes caller AbortSignal and timeoutMiddleware deadline without AbortSignal.any", async () => {
+    const mw = timeoutMiddleware(30);
+    const caller = new AbortController();
+    let observedSignal: AbortSignal | undefined;
+
+    const call = {
+      method: { requestStream: false, responseStream: false },
+      request: {},
+      async *next(_req: unknown, opts: { signal?: AbortSignal }) {
+        observedSignal = opts.signal;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return "done";
+      },
+    };
+
+    const gen = mw(call as never, { signal: caller.signal });
+    const pending = gen.next();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(observedSignal?.aborted).toBe(false);
+    caller.abort(new Error("caller-cancelled"));
+    expect(observedSignal?.aborted).toBe(true);
+    await pending;
+
+    // Also verify deadline abort when caller does not abort.
+    const caller2 = new AbortController();
+    let observedSignal2: AbortSignal | undefined;
+    const call2 = {
+      method: { requestStream: false, responseStream: false },
+      request: {},
+      async *next(_req: unknown, opts: { signal?: AbortSignal }) {
+        observedSignal2 = opts.signal;
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return "done";
+      },
+    };
+    await mw(call2 as never, { signal: caller2.signal }).next();
+    expect(observedSignal2?.aborted).toBe(true);
+    expect((observedSignal2?.reason as Error | undefined)?.name).toBe(
+      "TimeoutError"
+    );
   });
 });

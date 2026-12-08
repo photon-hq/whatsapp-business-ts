@@ -48,6 +48,12 @@ export interface ResumableAttemptContext {
 export interface ResumableReconnectHooks<T> {
   /** Commit a resume cursor after a catch-up or live event is delivered. */
   readonly advanceCursor?: (cursor: string) => void;
+  /**
+   * Optional per-page timeout (in ms) for `fetchMissed` calls during catch-up.
+   * Prevents a hung unary RPC without a client-level deadline from blocking
+   * reconnection indefinitely even if the primed live stream stalls.
+   */
+  readonly catchUpPageTimeoutMs?: number;
   /** Extract the non-empty cursor from a yielded event for dedup and advancement. */
   readonly getEventCursor?: (event: T) => string | undefined;
 }
@@ -260,10 +266,96 @@ function nextPageCursor<T>(
   page: ResumableCatchUpPage<T>,
   currentCursor: string
 ): string | undefined {
-  if (!(page.hasMore && page.nextCursor) || page.nextCursor === currentCursor) {
+  if (!page.hasMore) {
     return undefined;
   }
+  if (!page.nextCursor || page.nextCursor === currentCursor) {
+    throw new Error(
+      `Catch-up page reported hasMore=true without advancing cursor (stuck at "${currentCursor}")`
+    );
+  }
   return page.nextCursor;
+}
+
+function fetchCatchUpPage<T>(
+  fetchMissed: (
+    cursor: string,
+    signal?: AbortSignal
+  ) => Promise<FetchMissedPage<T>>,
+  pageCursor: string,
+  attemptSignal: AbortSignal,
+  timeoutMs?: number
+): Promise<FetchMissedPage<T> | typeof ABORTED> {
+  if (!(timeoutMs && timeoutMs > 0)) {
+    return raceAbort(fetchMissed(pageCursor, attemptSignal), attemptSignal);
+  }
+  const pageController = new AbortController();
+  const onAttemptAbort = (): void => pageController.abort(attemptSignal.reason);
+  if (attemptSignal.aborted) {
+    onAttemptAbort();
+    return Promise.resolve(ABORTED);
+  }
+  attemptSignal.addEventListener("abort", onAttemptAbort, { once: true });
+
+  return new Promise<FetchMissedPage<T> | typeof ABORTED>((resolve, reject) => {
+    let settled = false;
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      attemptSignal.removeEventListener("abort", onAttemptAbort);
+      attemptSignal.removeEventListener("abort", onOuterAbort);
+    };
+    const onOuterAbort = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(ABORTED);
+    };
+    attemptSignal.addEventListener("abort", onOuterAbort, { once: true });
+    const timer = setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      const timeoutError = new Error(
+        `Catch-up fetchMissed timed out after ${timeoutMs}ms`
+      );
+      timeoutError.name = "TimeoutError";
+      pageController.abort(timeoutError);
+      reject(timeoutError);
+    }, timeoutMs);
+
+    let promise: Promise<FetchMissedPage<T>>;
+    try {
+      promise = fetchMissed(pageCursor, pageController.signal);
+    } catch (error) {
+      settled = true;
+      cleanup();
+      reject(error);
+      return;
+    }
+
+    promise.then(
+      (value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(error);
+      }
+    );
+  });
 }
 
 function resetBackoff(state: BackoffState, opts: ResolvedOptions): void {
@@ -347,15 +439,21 @@ async function* drainCatchUpPages<T>(
       return false;
     }
 
-    const rawPage: FetchMissedPage<T> | typeof ABORTED = await raceAbort(
-      fetchMissed(pageCursor, signal),
-      signal
+    const rawPage: FetchMissedPage<T> | typeof ABORTED = await fetchCatchUpPage(
+      fetchMissed,
+      pageCursor,
+      signal,
+      hooks?.catchUpPageTimeoutMs
     );
     if (rawPage === ABORTED || signal.aborted) {
       return false;
     }
 
     const page: ResumableCatchUpPage<T> = normalizePage(rawPage);
+    // Validate pagination progress BEFORE delivering events or resetting
+    // backoff so a buggy `hasMore: true` page with a missing/unchanged cursor
+    // fails the attempt instead of silently advancing past unread events.
+    const nextCursor: string | undefined = nextPageCursor(page, pageCursor);
     if (hasCatchUpProgress(page, pageCursor)) {
       resetBackoff(state, opts);
     }
@@ -365,7 +463,7 @@ async function* drainCatchUpPages<T>(
       return false;
     }
 
-    pageCursor = nextPageCursor(page, pageCursor);
+    pageCursor = nextCursor;
   }
 
   return !signal.aborted;
@@ -419,15 +517,15 @@ async function* consumeLiveWithDedup<T>(
       return;
     }
 
-    if (!receivedAtLeastOne) {
-      receivedAtLeastOne = true;
-      resetBackoff(state, opts);
-    }
-
     const event = settled.result.value;
     const eventCursor = extractCursor(event, hooks);
     if (handleLiveDedup(eventCursor, seenCursors)) {
       continue;
+    }
+
+    if (!receivedAtLeastOne) {
+      receivedAtLeastOne = true;
+      resetBackoff(state, opts);
     }
 
     yield event;

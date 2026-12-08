@@ -201,6 +201,7 @@ export class EventsResource {
             lastCursor = cursor;
           }
         },
+        catchUpPageTimeoutMs: stallTimeoutMs > 0 ? stallTimeoutMs : undefined,
         getEventCursor: (event) => event.cursor || undefined,
       }
     );
