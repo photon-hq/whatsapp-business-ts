@@ -625,7 +625,12 @@ describe("EventsResource.subscribe cancels the calls it drops", () => {
     const stream = new EventsResource(backend.client).subscribe({
       stallTimeoutMs: 0,
     });
-    const pending = stream[Symbol.asyncIterator]().next();
+    let pendingSettled = false;
+    const pending = stream[Symbol.asyncIterator]()
+      .next()
+      .finally(() => {
+        pendingSettled = true;
+      });
 
     try {
       expect(await waitFor(() => backend.calls.length === 1)).toBe(true);
@@ -633,13 +638,14 @@ describe("EventsResource.subscribe cancels the calls it drops", () => {
       expect(await waitFor(() => backend.calls[0]?.aborted === true)).toBe(
         true
       );
+      expect(await waitFor(() => pendingSettled)).toBe(true);
       expect((await pending).done).toBe(true);
     } finally {
       try {
         await stream.close();
-        await pending;
       } finally {
         backend.stop();
+        await pending.catch(() => undefined);
       }
     }
   });
