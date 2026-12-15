@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { WhatsAppError } from "../../src/errors/whatsapp-error.ts";
 import { MessageStatus } from "../../src/generated/photon/whatsapp/v1/message_service.ts";
 import {
   mapEvent,
@@ -439,5 +440,56 @@ describe("mapMissedEvent", () => {
   it("returns null for empty payload", () => {
     const result = mapMissedEvent({ cursor: { value: "c2" } } as any);
     expect(result).toBeNull();
+  });
+});
+
+describe("missing required timestamp", () => {
+  const message = {
+    id: "msg-ts",
+    from: "+1",
+    type: "text",
+    text: { body: "hi" },
+    contacts: [],
+    errors: [],
+  };
+  const status = {
+    id: "st-ts",
+    status: MessageStatus.MESSAGE_STATUS_DELIVERED,
+    recipientId: "+1",
+    errors: [],
+  };
+
+  it("mapInboundMessage throws instead of returning Date(0)", () => {
+    expect(() => mapInboundMessage(message as any)).toThrow(
+      "required timestamp (id: msg-ts)"
+    );
+    expect(() => mapInboundMessage(message as any)).toThrow(WhatsAppError);
+  });
+
+  it("mapEvent throws for a status update without timestamp", () => {
+    expect(() => mapEvent({ cursor: { value: "c" }, status } as any)).toThrow(
+      "status update without the required timestamp (id: st-ts)"
+    );
+  });
+
+  it("mapMissedEvent throws for message and status without timestamp", () => {
+    expect(() =>
+      mapMissedEvent({ cursor: { value: "c" }, message } as any)
+    ).toThrow(WhatsAppError);
+    expect(() =>
+      mapMissedEvent({ cursor: { value: "c" }, status } as any)
+    ).toThrow(WhatsAppError);
+  });
+
+  it("still maps valid timestamps", () => {
+    const ts = new Date("2024-05-06T07:08:09Z");
+    expect(
+      mapInboundMessage({ ...message, timestamp: ts } as any).timestamp
+    ).toBe(ts);
+    const ev = mapEvent({
+      cursor: { value: "c" },
+      status: { ...status, timestamp: ts },
+    } as any);
+    expect(ev?.type === "status" && ev.status.timestamp).toBe(ts);
   });
 });

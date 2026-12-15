@@ -5,6 +5,8 @@
  * that share similar names.
  */
 
+import { Status } from "nice-grpc-common";
+import { WhatsAppError } from "../errors/whatsapp-error.ts";
 import type {
   ContactCard as ProtoContactCard,
   Event as ProtoEvent,
@@ -376,6 +378,29 @@ function mapContactCardInput(input: ContactCardInput): ProtoContactCard {
 // Inbound: Proto → SDK
 // ---------------------------------------------------------------------------
 
+/**
+ * `timestamp` is required by the proto contract. Surface a violation instead of
+ * fabricating an epoch date that callers cannot tell apart from a real one.
+ */
+function requireTimestamp(
+  timestamp: Date | undefined,
+  kind: string,
+  id: string
+): Date {
+  if (timestamp === undefined) {
+    throw new WhatsAppError(
+      `Server sent a ${kind} without the required timestamp (id: ${id})`,
+      {
+        code: "internalError",
+        grpcCode: Status.INTERNAL,
+        retryable: false,
+        context: { id },
+      }
+    );
+  }
+  return timestamp;
+}
+
 export function mapEvent(
   proto: ProtoSubscribeEventsResponse
 ): WhatsAppEvent | null {
@@ -428,7 +453,7 @@ export function mapInboundMessage(proto: ProtoInboundMessage): InboundMessage {
     id: proto.id,
     from: proto.from,
     fromUserId: proto.fromUserId,
-    timestamp: proto.timestamp ?? new Date(0),
+    timestamp: requireTimestamp(proto.timestamp, "message", proto.id),
     messageType: proto.type,
     contact: proto.contact
       ? { waId: proto.contact.waId, name: proto.contact.name }
@@ -653,7 +678,7 @@ function mapStatusUpdate(proto: ProtoStatusUpdate): StatusUpdate {
   return {
     id: proto.id,
     status: mapMessageStatus(proto.status),
-    timestamp: proto.timestamp ?? new Date(0),
+    timestamp: requireTimestamp(proto.timestamp, "status update", proto.id),
     recipientId: proto.recipientId,
     recipientUserId: proto.recipientUserId,
     conversation: proto.conversation
